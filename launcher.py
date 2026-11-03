@@ -1116,8 +1116,9 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
             self.send_json_response(500, {'success': False, 'error': f"Error al consultar Zonas: {str(e)}"})
 
     def handle_api_tareo_inasistencias(self):
-        """Consulta SPC_ACTIVIDAD_TRABAJADOR_BUSES en el rango de los últimos 2 meses
-        para el personal con Jornal SÍ e Inasistencia en el último día."""
+        """Consulta ActividadTrabajador (mes actual + mes anterior / últimos 2 meses)
+        para recuperar Zona y Cuartel de tareo en personal con Jornal SÍ + Inasistencia
+        o personal cuya Zona Labores quede vacía en el periodo actual."""
         try:
             import pyodbc
         except ImportError:
@@ -1170,9 +1171,16 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
             emp_groups.setdefault(emp_id, []).append(w)
 
         tareos_map = {}
+        resolved_worker_keys = set()
+
+        import re
+        def clean_zona_desc(raw_z):
+            if not raw_z:
+                return ''
+            return re.sub(r'\s*\(\s*(?:JOR\s*)?[\d\.]+\s*\)', '', str(raw_z), flags=re.IGNORECASE).strip()
 
         try:
-            conn = get_sql_connection(timeout=45)
+            conn = get_sql_connection(timeout=90)
             cur = conn.cursor()
 
             for emp_id, emp_workers in emp_groups.items():
@@ -1244,9 +1252,9 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                                     return cuarteles_map[cand]
                     return raw_str
 
-                # Consultar ActividadTrabajador directamente por lotes de 100 IdTrabajador
+                # Consultar ActividadTrabajador directamente por lotes de 400 IdTrabajador
                 all_wids = list(id_to_rut.keys())
-                batch_size = 100
+                batch_size = 400
                 for i in range(0, len(all_wids), batch_size):
                     chunk_wids = all_wids[i:i + batch_size]
                     ph = ','.join('?' for _ in chunk_wids)
@@ -1285,6 +1293,8 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                               AND a.IdTrabajador IN ({ph})
                               AND a.FechaActividad >= ?
                               AND a.FechaActividad <= ?
+                              AND a.IdZona IS NOT NULL
+                              AND a.IdZona > 0
                               AND (act.SwVacaciones IS NULL OR act.SwVacaciones = 0)
                               AND (act.SwLicencias IS NULL OR act.SwLicencias = 0)
                               AND (act.SwPermiso IS NULL OR act.SwPermiso = 0)
@@ -1296,12 +1306,19 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                         )
                         SELECT IdTrabajador, RutTrabajador, FechaActividad, Zona, Cuartel, Actividad, Labor
                         FROM RankedActividad
-                        WHERE rn = 1
+                        WHERE rn <= 10
+                        ORDER BY IdTrabajador, rn
                     """
                     cur.execute(sql, (emp_id, *chunk_wids, desde_str, hasta_str))
                     for r in cur.fetchall():
                         wid = str(r[0]).strip()
                         rut = str(r[1]).strip() if r[1] else id_to_rut.get(wid, '')
+                        if not rut:
+                            continue
+                        emp_key = f"{rut}_{emp_id}"
+                        if emp_key in tareos_map:
+                            continue
+
                         act_name = str(r[5] or '').strip().upper()
                         lab_name = str(r[6] or '').strip().upper()
 
@@ -1310,24 +1327,30 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                         if is_inasist:
                             continue
 
+                        zona_val = clean_zona_desc(r[3])
+                        if not zona_val or zona_val == '0':
+                            continue
+
                         fec = r[2]
                         fec_str = fec.strftime('%Y-%m-%d') if isinstance(fec, (datetime.date, datetime.datetime)) else str(fec)
                         cuartel_val = resolve_cuartel_desc(r[4])
                         info = {
                             'fecha': fec_str,
-                            'zona': str(r[3] or '').strip(),
+                            'zona': zona_val,
                             'cuartel': cuartel_val,
                             'actividad': str(r[5] or '').strip(),
                             'labor': str(r[6] or '').strip()
                         }
-                        if rut:
+                        tareos_map[emp_key] = info
+                        if rut not in tareos_map:
                             tareos_map[rut] = info
+                        resolved_worker_keys.add(emp_key)
 
                 # Si aún quedan trabajadores sin tareo y tienen RUT numérico, intentar búsqueda complementaria por RutTrabajador
-                unresolved_ruts = [
-                    int(w.get('rut')) for w in emp_workers 
-                    if str(w.get('rut') or '').strip() not in tareos_map and str(w.get('rut') or '').strip().isdigit()
-                ]
+                unresolved_ruts = list({
+                    int(str(w.get('rut')).strip()) for w in emp_workers
+                    if str(w.get('rut') or '').strip().isdigit() and f"{str(w.get('rut')).strip()}_{emp_id}" not in tareos_map
+                })
                 if unresolved_ruts:
                     for i in range(0, len(unresolved_ruts), batch_size):
                         chunk_ruts = unresolved_ruts[i:i + batch_size]
@@ -1367,6 +1390,8 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                                   AND a.RutTrabajador IN ({ph})
                                   AND a.FechaActividad >= ?
                                   AND a.FechaActividad <= ?
+                                  AND a.IdZona IS NOT NULL
+                                  AND a.IdZona > 0
                                   AND (act.SwVacaciones IS NULL OR act.SwVacaciones = 0)
                                   AND (act.SwLicencias IS NULL OR act.SwLicencias = 0)
                                   AND (act.SwPermiso IS NULL OR act.SwPermiso = 0)
@@ -1378,34 +1403,46 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                             )
                             SELECT IdTrabajador, RutTrabajador, FechaActividad, Zona, Cuartel, Actividad, Labor
                             FROM RankedActividadRut
-                            WHERE rn = 1
+                            WHERE rn <= 10
+                            ORDER BY RutTrabajador, rn
                         """
                         cur.execute(sql_rut, (emp_id, *chunk_ruts, desde_str, hasta_str))
                         for r in cur.fetchall():
                             rut = str(r[1]).strip()
+                            if not rut:
+                                continue
+                            emp_key = f"{rut}_{emp_id}"
+                            if emp_key in tareos_map:
+                                continue
                             act_name = str(r[5] or '').strip().upper()
                             lab_name = str(r[6] or '').strip().upper()
                             is_inasist = any(kw in act_name or (lab_name and kw in lab_name) for kw in inasistencias_keywords)
                             if is_inasist:
                                 continue
+                            zona_val = clean_zona_desc(r[3])
+                            if not zona_val or zona_val == '0':
+                                continue
                             fec = r[2]
                             fec_str = fec.strftime('%Y-%m-%d') if isinstance(fec, (datetime.date, datetime.datetime)) else str(fec)
                             cuartel_val = resolve_cuartel_desc(r[4])
-                            if rut and rut not in tareos_map:
-                                tareos_map[rut] = {
-                                    'fecha': fec_str,
-                                    'zona': str(r[3] or '').strip(),
-                                    'cuartel': cuartel_val,
-                                    'actividad': str(r[5] or '').strip(),
-                                    'labor': str(r[6] or '').strip()
-                                }
+                            info = {
+                                'fecha': fec_str,
+                                'zona': zona_val,
+                                'cuartel': cuartel_val,
+                                'actividad': str(r[5] or '').strip(),
+                                'labor': str(r[6] or '').strip()
+                            }
+                            tareos_map[emp_key] = info
+                            if rut not in tareos_map:
+                                tareos_map[rut] = info
+                            resolved_worker_keys.add(emp_key)
             conn.close()
         except Exception as e_batch:
             print(f"Advertencia en consulta por lotes de tareos: {e_batch}")
 
         self.send_json_response(200, {
             'success': True,
-            'count': len(tareos_map),
+            'count': len(resolved_worker_keys),
             'tareos': tareos_map,
             'range': f"{desde_dt.strftime('%d-%m-%Y')} a {hasta_dt.strftime('%d-%m-%Y')}"
         })

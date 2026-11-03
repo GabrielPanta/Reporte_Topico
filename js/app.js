@@ -1252,19 +1252,20 @@
   function formatZonaValue(rawVal, empresaContext) {
     if (rawVal === null || rawVal === undefined || rawVal === '') return '';
     const strVal = String(rawVal).trim();
-    if (!strVal || strVal === '(en blanco)' || strVal === '-' || strVal.toLowerCase() === 'null') return '';
+    if (!strVal || strVal === '0' || strVal === '(en blanco)' || strVal === '-' || strVal.toLowerCase() === 'null' || strVal.toLowerCase() === 'none') return '';
 
     // Caso 1: Si ya empieza con número seguido de letras (ej. "54 GERENCIA GENERAL", "54 SANTA ROSA", "58 APROA")
     const match = strVal.match(/^(\d+)\s*[-:]?\s*([A-Za-zÁ-Úá-úñÑ].*)$/);
     if (match) {
       const numId = match[1];
       const textPart = cleanZoneText(match[2]);
+      if (numId === '0' && (!textPart || textPart.toLowerCase() === 'sin zona')) return '';
       // Si ya tiene una descripción válida en los datos, PRESERVARLA SIEMPRE (nunca sobreescribir con otra empresa)
       if (textPart && textPart.toLowerCase() !== 'null' && textPart.toLowerCase() !== 'en blanco') {
         return `${numId} ${textPart}`.trim();
       }
       const catalogNom = getZonaNameForEmpresa(empresaContext, numId);
-      return catalogNom ? `${numId} ${catalogNom}`.trim() : numId;
+      return catalogNom ? `${numId} ${catalogNom}`.trim() : (numId === '0' ? '' : numId);
     }
 
     // Caso 2: Si es puramente numérico (ej. "54", "58", "853", "858")
@@ -1273,7 +1274,7 @@
       if (catalogNom) {
         return `${strVal} ${catalogNom}`.trim();
       }
-      return strVal;
+      return strVal === '0' ? '' : strVal;
     }
 
     // Caso 3: Si es solo texto (ej. "GERENCIA GENERAL", "SANTA ROSA", "FUNDO EL PAPAYO")
@@ -1287,6 +1288,13 @@
     }
 
     return cleanTxt;
+  }
+
+  // Obtiene el tareo de respaldo (mes anterior / últimos 2 meses) por RUT y Empresa
+  function getTareoFallbackForWorker(cleanRut, empContext) {
+    if (!cleanRut || !state.tareosInasistencias) return null;
+    const empId = resolveEmpresaId(empContext);
+    return state.tareosInasistencias[`${cleanRut}_${empId}`] || state.tareosInasistencias[cleanRut] || null;
   }
 
   // Extrae el valor raw sin pre-formatear
@@ -1588,6 +1596,7 @@
       const digStr = String(rawDig || '').trim().toUpperCase();
       const isJornal = (digStr === 'SI' || digStr === 'SÍ' || digStr === '1');
       const isInasist = act && isTareoInasistencia(act);
+      const hasRegularLabor = act && !isAbsenceActivity(act);
       const rawRut = (row1 && (row1[keyCol1] || row1['RutTrabajador'] || row1['Rut'] || row1['DNI'])) ||
                      (row2 && (row2['RUT/DNI'] || row2['RutTrabajador'] || row2['Rut']));
       const cleanRut = cleanWorkerDni(rawRut);
@@ -1596,20 +1605,25 @@
                          (row2 ? extractFromRow(row2, ['empresa', 'idempresa', 'nomempresa', 'razonsocial', 'compania']) : '') ||
                          (typeof getSelectedEmpresaId === 'function' ? getSelectedEmpresaId() : '14');
 
-      if (isJornal && isInasist && cleanRut && state.tareosInasistencias && state.tareosInasistencias[cleanRut]) {
-        return formatZonaValue(state.tareosInasistencias[cleanRut].zona, empContext);
+      const tareoFallback = getTareoFallbackForWorker(cleanRut, empContext);
+      const zFromTareo = (tareoFallback && tareoFallback.zona) ? formatZonaValue(tareoFallback.zona, empContext) : '';
+      const zFromF1 = formatZonaValue(extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']), empContext);
+
+      if (isJornal) {
+        const zFromF2Regular = (hasRegularLabor && row2)
+          ? formatZonaValue(extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion', 'lugar', 'zonatrabajo']), empContext)
+          : '';
+        if (isInasist) {
+          return zFromTareo || zFromF2Regular || zFromF1;
+        }
+        return zFromF2Regular || zFromTareo || zFromF1;
       }
 
-      const hasRegularLabor = act && !isAbsenceActivity(act);
-      let rawZ = '';
+      const zFromF2Any = row2 ? formatZonaValue(extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion', 'lugar', 'zonatrabajo']), empContext) : '';
       if (hasRegularLabor && row2) {
-        rawZ = extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion', 'lugar', 'zonatrabajo']) ||
-               extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']);
-      } else {
-        rawZ = extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']) ||
-               (row2 ? extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion', 'lugar']) : '');
+        return zFromF2Any || zFromF1 || zFromTareo;
       }
-      return formatZonaValue(rawZ, empContext);
+      return zFromF1 || zFromF2Any || zFromTareo;
     }
 
     if (targetCol === 'SubCentroCosto / Cuartel') {
@@ -1619,21 +1633,34 @@
       const digStr = String(rawDig || '').trim().toUpperCase();
       const isJornal = (digStr === 'SI' || digStr === 'SÍ' || digStr === '1');
       const isInasist = act && isTareoInasistencia(act);
+      const hasRegularLabor = act && !isAbsenceActivity(act);
       const rawRut = (row1 && (row1[keyCol1] || row1['RutTrabajador'] || row1['Rut'] || row1['DNI'])) ||
                      (row2 && (row2['RUT/DNI'] || row2['RutTrabajador'] || row2['Rut']));
       const cleanRut = cleanWorkerDni(rawRut);
 
-      if (isJornal && isInasist && cleanRut && state.tareosInasistencias && state.tareosInasistencias[cleanRut]) {
-        return state.tareosInasistencias[cleanRut].cuartel || '';
+      const empContext = extractFromRow(row1, ['empresa', 'idempresa', 'nomempresa', 'razonsocial', 'compania']) ||
+                         (row2 ? extractFromRow(row2, ['empresa', 'idempresa', 'nomempresa', 'razonsocial', 'compania']) : '') ||
+                         (typeof getSelectedEmpresaId === 'function' ? getSelectedEmpresaId() : '14');
+
+      const tareoFallback = getTareoFallbackForWorker(cleanRut, empContext);
+      const cFromTareo = (tareoFallback && tareoFallback.cuartel) ? tareoFallback.cuartel : '';
+      const cFromF1 = extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel']);
+
+      if (isJornal) {
+        const cFromF2Regular = (hasRegularLabor && row2)
+          ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel', 'area', 'seccion'])
+          : '';
+        if (isInasist) {
+          return cFromTareo || cFromF2Regular || cFromF1;
+        }
+        return cFromF2Regular || cFromTareo || cFromF1;
       }
 
-      const hasRegularLabor = act && !isAbsenceActivity(act);
+      const cFromF2Any = row2 ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel', 'area', 'seccion']) : '';
       if (hasRegularLabor && row2) {
-        return extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel', 'area', 'seccion']) ||
-               extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel']);
+        return cFromF2Any || cFromF1 || cFromTareo;
       }
-      return extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'centrodecosto', 'ceco', 'subceco', 'lote', 'valvula', 'nomcuartel']) ||
-             (row2 ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote']) : '');
+      return cFromF1 || cFromF2Any || cFromTareo;
     }
 
     const isPriorityFile2 = FILE2_PRIORITY_COLUMNS.includes(targetCol);
@@ -2258,7 +2285,7 @@
       };
 
       const result = await fetchSqlWithMultiCompany('/api/ultimo-dia', p);
-      if (!result.success || !result.data || result.data.length === 0) {
+      if (!result.success || !Array.isArray(result.data)) {
         throw new Error(result.error || 'No se obtuvieron registros de labores / último día.');
       }
 
@@ -2457,56 +2484,93 @@
     }
   }
 
-  // Sincroniza tareos de los últimos 2 meses (SPC_ACTIVIDAD_TRABAJADOR_BUSES)
-  // exclusivamente para el personal con Jornal "SÍ" que presente inasistencias en el último día
+  // Sincroniza tareos del mes anterior / últimos 2 meses (ActividadTrabajador)
+  // para personal con Jornal "SÍ" + inasistencia y para cualquier trabajador cuya Zona Labores quede vacía
   async function syncTareosInasistencias(file1Rows, file2Rows, mes, anio) {
     if (!file1Rows || !Array.isArray(file1Rows) || file1Rows.length === 0) return;
-    if (!file2Rows || !Array.isArray(file2Rows) || file2Rows.length === 0) return;
     if (window.location.protocol === 'file:') return;
 
+    const rows2 = Array.isArray(file2Rows) ? file2Rows : [];
+
     try {
-      // 1. Indexar Archivo 2 por RUT normalizado
+      // 1. Indexar Archivo 2 por RUT + Empresa (y por RUT) priorizando filas con labor efectiva
+      const file2ByEmpMap = new Map();
       const file2Map = new Map();
-      file2Rows.forEach(r => {
+      rows2.forEach(r => {
         const rawRut = r['RUT/DNI'] || r['RutTrabajador'] || r['Rut'] || r['Dni'] || r['DNI'] || extractFromRow(r, ['rut', 'dni', 'documento']);
         const dni = cleanWorkerDni(rawRut);
-        if (dni) {
+        if (!dni) return;
+
+        const rawEmp2 = extractFromRow(r, ['idempresa', 'empresa']) || '';
+        const empId2 = rawEmp2 ? resolveEmpresaId(rawEmp2) : '';
+        const empKey = empId2 ? `${dni}_${empId2}` : '';
+
+        const shouldReplace = (existingRow) => {
+          if (!existingRow) return true;
+          const existingAct = extractRawFromRow(existingRow, ['actividad', 'tipoactividad', 'motivo']) || '';
+          const newAct = extractRawFromRow(r, ['actividad', 'tipoactividad', 'motivo']) || '';
+          const existingIsFalta = !existingAct || isAbsenceActivity(existingAct);
+          const newIsFalta = !newAct || isAbsenceActivity(newAct);
+          return existingIsFalta && !newIsFalta;
+        };
+
+        if (empKey && shouldReplace(file2ByEmpMap.get(empKey))) {
+          file2ByEmpMap.set(empKey, r);
+        }
+        if (shouldReplace(file2Map.get(dni))) {
           file2Map.set(dni, r);
         }
       });
 
-      // 2. Identificar trabajadores candidatos: Jornal == SÍ && inasistencia en último día
+      // 2. Identificar trabajadores candidatos:
+      //    a) Personal con Jornal == SÍ e inasistencia en el último día
+      //    b) Cualquier trabajador activo cuya Zona Labores quede vacía tras evaluar Fuente 2 y Fuente 1
       const targetWorkers = [];
-      const seenRuts = new Set();
+      const seenKeys = new Set();
 
       file1Rows.forEach(r1 => {
-        const rawDig = extractRawFromRow(r1, ['tienedigitacionjornal', 'tienedigitacion', 'digitacion', 'jornal', 'tienejornal', 'digitado', 'esjornal']);
-        const digStr = String(rawDig || '').trim().toUpperCase();
-        const isJornal = (digStr === 'SI' || digStr === 'SÍ' || digStr === '1');
-        if (!isJornal) return;
+        if (isWorkerFiniquitado(r1)) return;
 
         const rawRut = r1['RutTrabajador'] || r1['Rut'] || r1['DNI'] || r1['Dni'] || extractFromRow(r1, ['rut', 'dni', 'documento']);
         const dni = cleanWorkerDni(rawRut);
-        if (!dni || seenRuts.has(dni)) return;
+        if (!dni) return;
 
-        const r2 = file2Map.get(dni);
-        if (!r2) return;
+        const rawEmp1 = extractFromRow(r1, ['idempresa', 'empresa']);
+        const empContext = rawEmp1 || (typeof getSelectedEmpresaId === 'function' ? getSelectedEmpresaId() : '14');
+        const empId = resolveEmpresaId(empContext);
+        const workerEmpKey = `${dni}_${empId}`;
+        if (seenKeys.has(workerEmpKey)) return;
 
-        const act = extractFromRow(r2, ['actividad', 'tipoactividad', 'motivo', 'situacion', 'condicion', 'licencia', 'tipoausencia']);
-        const lab = extractFromRow(r2, ['labor', 'labores', 'detallelabor', 'tarea', 'descripcionlabor']);
-        const isInasistencia = (act && isTareoInasistencia(act)) || (lab && isTareoInasistencia(lab));
-        if (!isInasistencia) return;
+        const r2 = file2ByEmpMap.get(workerEmpKey) || file2Map.get(dni) || null;
+
+        const rawDig = extractRawFromRow(r1, ['tienedigitacionjornal', 'tienedigitacion', 'digitacion', 'jornal', 'tienejornal', 'digitado', 'esjornal']) ||
+                       (r2 ? extractRawFromRow(r2, ['tienedigitacionjornal', 'tienedigitacion', 'digitacion', 'jornal', 'tienejornal', 'digitado', 'esjornal']) : '');
+        const digStr = String(rawDig || '').trim().toUpperCase();
+        const isJornal = (digStr === 'SI' || digStr === 'SÍ' || digStr === '1');
+
+        const act = r2 ? extractFromRow(r2, ['actividad', 'tipoactividad', 'motivo', 'situacion', 'condicion', 'licencia', 'tipoausencia']) : '';
+        const lab = r2 ? extractFromRow(r2, ['labor', 'labores', 'detallelabor', 'tarea', 'descripcionlabor']) : '';
+        const isInasistencia = Boolean(r2 && ((act && isTareoInasistencia(act)) || (lab && isTareoInasistencia(lab))));
+        const hasRegularLaborInF2 = Boolean(r2 && (act || lab) && !isAbsenceActivity(act) && !isAbsenceActivity(lab));
+
+        const zFromF2 = r2 ? formatZonaValue(extractFromRow(r2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion', 'lugar', 'zonatrabajo']), empContext) : '';
+        const zFromF1 = formatZonaValue(extractFromRow(r1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']), empContext);
+        const cFromF2 = r2 ? extractFromRow(r2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote', 'valvula']) : '';
+
+        // Jornal = SÍ: consultar tareo anterior si aún no tiene labor regular en el mes actual, si tiene inasistencia, o si falta Zona/Cuartel en Fuente 2
+        // Jornal = NO: consultar tareo anterior únicamente si Zona queda vacía tanto en Fuente 2 como en Fuente 1
+        const needsJornalTareo = isJornal && (isInasistencia || !hasRegularLaborInF2 || !zFromF2 || !cFromF2);
+        const isZonaEmptyAll = !zFromF2 && !zFromF1;
+
+        if (!needsJornalTareo && !isZonaEmptyAll) return;
 
         // Obtener código de trabajador numérico de 6 dígitos
-        let idTrab = String(r1['CodigoTrabajador'] || r1['CodTrabajador'] || r2['IDTRABAJADOR'] || r2['IdTrabajador'] || '').trim();
+        let idTrab = String(r1['CodigoTrabajador'] || r1['CodTrabajador'] || (r2 && (r2['IDTRABAJADOR'] || r2['IdTrabajador'])) || '').trim();
         if (idTrab && /^\d+$/.test(idTrab) && idTrab.length < 6) {
           idTrab = idTrab.padStart(6, '0');
         }
 
-        const rawEmp = extractFromRow(r1, ['idempresa', 'empresa']) || extractFromRow(r2, ['idempresa', 'empresa']) || '14';
-        const empId = resolveEmpresaId(rawEmp);
-
-        seenRuts.add(dni);
+        seenKeys.add(workerEmpKey);
         targetWorkers.push({
           rut: dni,
           idTrabajador: idTrab,
@@ -2518,7 +2582,7 @@
         return;
       }
 
-      console.log(`[Tareos] Consultando tareos de últimos 2 meses para ${targetWorkers.length} trabajadores con Jornal SÍ e inasistencia...`);
+      console.log(`[Tareos] Consultando tareos (mes anterior / últimos 2 meses) para ${targetWorkers.length} trabajadores (inasistencias con Jornal o Zona vacía)...`);
       const resp = await fetch('/api/tareo-inasistencias', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2534,15 +2598,15 @@
         if (json.success && json.tareos) {
           if (!state.tareosInasistencias) state.tareosInasistencias = {};
           Object.assign(state.tareosInasistencias, json.tareos);
-          const foundCount = Object.keys(json.tareos).length;
-          console.log(`[Tareos] Obtenidos ${foundCount} tareos de últimos 2 meses con éxito (${json.range}).`);
+          const foundCount = json.count !== undefined ? json.count : Object.keys(json.tareos).length;
+          console.log(`[Tareos] Obtenidos ${foundCount} tareos de respaldo con éxito (${json.range}).`);
           if (foundCount > 0) {
-            showToast(`${foundCount} zonas de tareo recuperadas para personal con inasistencias.`, 'info', 4000);
+            showToast(`${foundCount} zonas/cuarteles recuperados desde tareos anteriores.`, 'info', 4000);
           }
         }
       }
     } catch (err) {
-      console.warn('Advertencia al consultar tareos de inasistencias:', err);
+      console.warn('Advertencia al consultar tareos de respaldo:', err);
     }
   }
 
@@ -2759,16 +2823,22 @@
 
       showToast(`Sincronizando ${activeTasks.length} fuentes seleccionadas desde SQL Server (Empresa ${p1.idEmpresa || getSelectedEmpresaId()})...`, 'info');
 
+      state.tareosInasistencias = {};
       const results = await Promise.allSettled(activeTasks);
 
       const successful = results.filter(r => r.status === 'fulfilled').length;
       checkProcessingReadiness();
 
       if (successful > 0) {
+        if (state.file1.data && state.file1.data.length > 0) {
+          const syncMes = (p2 && p2.mes) || (p1 && p1.mes);
+          const syncAnio = (p2 && p2.anio) || (p1 && p1.anio);
+          await syncTareosInasistencias(state.file1.data, state.file2.data || [], syncMes, syncAnio);
+        }
         playSuccessSound('chime');
         showToast(`${successful} de ${activeTasks.length} fuentes sincronizadas con éxito. Consolidando...`, 'success');
         setTimeout(() => {
-          if (state.file1.data && state.file2.data && state.file3.data) {
+          if (state.file1.data && state.file1.data.length > 0) {
             handleProcessData();
           }
         }, 350);
@@ -2906,6 +2976,7 @@
     const defaultHeaderBtnHtml = '<svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg> <span>Sincronizar SQL</span>';
 
     state.isSyncingAll = true;
+    state.tareosInasistencias = {};
     try {
       if (btnHeader) {
         btnHeader.disabled = true;
@@ -3016,10 +3087,10 @@
       // Esperar a que las 5 consultas en paralelo terminen
       await Promise.allSettled([task1, task2, task3, task4, task5]);
 
-      // Consultar dinámicamente los tareos de los últimos 2 meses para el personal con Jornal SÍ e inasistencias
-      if (state.file1.data && state.file2.data) {
-        setOverallProgress(92, 'Consultando tareos recientes (últimos 2 meses) para inasistencias con Jornal...');
-        await syncTareosInasistencias(state.file1.data, state.file2.data, activeMes, activeAnio);
+      // Consultar dinámicamente los tareos del mes anterior / últimos 2 meses para inasistencias con Jornal y personal con Zona vacía
+      if (state.file1.data && state.file1.data.length > 0) {
+        setOverallProgress(92, 'Consultando tareos del mes anterior / recientes para completar Zonas y Cuarteles...');
+        await syncTareosInasistencias(state.file1.data, state.file2.data || [], activeMes, activeAnio);
       }
 
       // ==========================================
@@ -4752,33 +4823,58 @@
       // Zona Labores y SubCentroCosto / Cuartel
       const hasRegularLaborInFile2 = row2 && (actividadVal || laborVal) && !isAbsenceActivity(actividadVal) && !isAbsenceActivity(laborVal);
 
-      // Regla especial: Personal con Jornal SÍ e Inasistencia en el último día -> tomar zona de tareo y cuartel de SPC_ACTIVIDAD_TRABAJADOR_BUSES (últimos 2 meses)
+      // Jornal = SÍ:
+      //   - Si el último día es Inasistencia: 1° Tareo anterior/reciente -> 2° Fuente 2 -> 3° Ficha (Fuente 1)
+      //   - En los demás casos (con o sin registro en el mes actual): 1° Fuente 2 (mes actual) -> 2° Tareo mes anterior/reciente -> 3° Ficha (Fuente 1)
+      // Jornal = NO:
+      //   - Con labor efectiva en Fuente 2: 1° Fuente 2 -> 2° Ficha (Fuente 1) -> 3° Tareo anterior (si ambas vacías)
+      //   - Sin labor efectiva en Fuente 2: 1° Ficha (Fuente 1) -> 2° Fuente 2 -> 3° Tareo anterior (si ambas vacías)
       const rawDigVal = extractRawFromRow(row1, ['tienedigitacionjornal', 'tienedigitacion', 'digitacion', 'jornal', 'tienejornal', 'digitado', 'esjornal']) ||
                         (row2 ? extractRawFromRow(row2, ['tienedigitacionjornal', 'tienedigitacion', 'digitacion', 'jornal', 'tienejornal', 'digitado', 'esjornal']) : '');
       const digStrVal = String(rawDigVal || '').trim().toUpperCase();
       const isJornalSi = (digStrVal === 'SI' || digStrVal === 'SÍ' || digStrVal === '1');
       const hasInasistencia = (actividadVal && isTareoInasistencia(actividadVal)) || (laborVal && isTareoInasistencia(laborVal));
       const cleanDniKey = cleanWorkerDni(workerId);
-      const tareoReciente = (isJornalSi && hasInasistencia && state.tareosInasistencias && state.tareosInasistencias[cleanDniKey]) ? state.tareosInasistencias[cleanDniKey] : null;
+      const tareoFallback = getTareoFallbackForWorker(cleanDniKey, empresaConsolidada);
 
       let zonaConsolidada = '';
       let cuartelConsolidado = '';
 
-      if (tareoReciente) {
-        zonaConsolidada = formatZonaValue(tareoReciente.zona, empresaConsolidada);
-        cuartelConsolidado = tareoReciente.cuartel || '';
+      if (isJornalSi) {
+        const zFromF2 = (hasRegularLaborInFile2 && row2)
+          ? formatZonaValue(extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion']), empresaConsolidada)
+          : '';
+        const cFromF2 = (hasRegularLaborInFile2 && row2)
+          ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote', 'valvula'])
+          : '';
+        const zFromTareo = (tareoFallback && tareoFallback.zona) ? formatZonaValue(tareoFallback.zona, empresaConsolidada) : '';
+        const cFromTareo = (tareoFallback && tareoFallback.cuartel) ? tareoFallback.cuartel : '';
+        const zFromF1 = formatZonaValue(extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']), empresaConsolidada);
+        const cFromF1 = extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'ceco', 'lote']);
+
+        if (hasInasistencia) {
+          zonaConsolidada = zFromTareo || zFromF2 || zFromF1;
+          cuartelConsolidado = cFromTareo || cFromF2 || cFromF1;
+        } else {
+          zonaConsolidada = zFromF2 || zFromTareo || zFromF1;
+          cuartelConsolidado = cFromF2 || cFromTareo || cFromF1;
+        }
       } else if (hasRegularLaborInFile2 && row2) {
-        const rawZ2 = extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion']) ||
-                      extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']);
-        zonaConsolidada = formatZonaValue(rawZ2, empresaConsolidada);
+        const zFromF2 = formatZonaValue(extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion']), empresaConsolidada);
+        const zFromF1 = formatZonaValue(extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']), empresaConsolidada);
+        zonaConsolidada = zFromF2 || zFromF1 || (tareoFallback ? formatZonaValue(tareoFallback.zona, empresaConsolidada) : '');
+
         cuartelConsolidado = extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote', 'valvula']) ||
-                             extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'ceco', 'lote']);
+                             extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'ceco', 'lote']) ||
+                             (tareoFallback && tareoFallback.cuartel ? tareoFallback.cuartel : '');
       } else {
-        const rawZ1 = extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']) ||
-                      (row2 ? extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion']) : '');
-        zonaConsolidada = formatZonaValue(rawZ1, empresaConsolidada);
+        const zFromF1 = formatZonaValue(extractFromRow(row1, ['zonalabores', 'zonadelabores', 'zona', 'sede', 'fundo', 'campo', 'centrocostopredio']), empresaConsolidada);
+        const zFromF2 = row2 ? formatZonaValue(extractFromRow(row2, ['zona', 'zonalabores', 'zonadelabores', 'sede', 'fundo', 'campo', 'ubicacion']), empresaConsolidada) : '';
+        zonaConsolidada = zFromF1 || zFromF2 || (tareoFallback ? formatZonaValue(tareoFallback.zona, empresaConsolidada) : '');
+
         cuartelConsolidado = extractFromRow(row1, ['subcentrocostocuartel', 'subcentrocosto', 'cuartel', 'centrocosto', 'ceco', 'lote']) ||
-                             (row2 ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote', 'valvula']) : '');
+                             (row2 ? extractFromRow(row2, ['cuartelsector', 'cuartel_sector', 'cuartel', 'sector', 'subcentrocostocuartel', 'subcentrocosto', 'centrocosto', 'ceco', 'lote', 'valvula']) : '') ||
+                             (tareoFallback && tareoFallback.cuartel ? tareoFallback.cuartel : '');
       }
 
       // ENCARGADO: IdCuadrilla + Descripcion de la Cuadrilla
@@ -6651,12 +6747,12 @@
           return;
         }
         showToast('Recalculando cruce de 23 columnas consolidadas...', 'info');
-        if (state.file1.data && state.file2.data && (!state.tareosInasistencias || Object.keys(state.tareosInasistencias).length === 0)) {
+        if (state.file1.data && state.file1.data.length > 0 && (!state.tareosInasistencias || Object.keys(state.tareosInasistencias).length === 0)) {
           const selMes = document.getElementById('quick-param-mes');
           const selAnio = document.getElementById('quick-param-anio');
           const m = selMes ? selMes.value : null;
           const a = selAnio ? selAnio.value : null;
-          await syncTareosInasistencias(state.file1.data, state.file2.data, m, a);
+          await syncTareosInasistencias(state.file1.data, state.file2.data || [], m, a);
         }
         handleProcessData();
       });
