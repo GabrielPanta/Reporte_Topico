@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Unifrutti | Sistema de Control de Asistencia y Transporte</title>
+  <title>Unifrutti | Sistema de Control de Asistencia y Transporte (v2.4)</title>
   <meta name="description" content="Sistema empresarial de control y consolidación de asistencia, labores y transporte para Unifrutti Perú.">
   
   <!-- Google Fonts -->
@@ -29,7 +29,7 @@
           </div>
           <div class="sidebar-brand-text">
             <span class="sidebar-brand-title">Unifrutti Perú</span>
-            <span class="sidebar-brand-subtitle">GESTIÓN ASISTENCIAS</span>
+            <span class="sidebar-brand-subtitle">GESTIÓN ASISTENCIAS • v2.4</span>
           </div>
         </div>
         <button type="button" class="btn-sidebar-collapse" id="btn-sidebar-collapse" title="Colapsar / Expandir menú (Ctrl+B)" aria-label="Colapsar menú">
@@ -88,7 +88,10 @@
       <!-- Header with Title & Functional Action Buttons -->
       <header class="app-workspace-header">
         <div class="workspace-header-title-block">
-          <h1 class="workspace-title">Control de Asistencia & Transporte</h1>
+          <h1 class="workspace-title" style="display: flex; align-items: center; gap: 0.55rem;">
+            <span>Control de Asistencia & Transporte</span>
+            <span style="display: inline-flex; align-items: center; padding: 0.15rem 0.55rem; font-size: 0.75rem; font-weight: 700; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #059669; border: 1px solid rgba(16, 185, 129, 0.35); letter-spacing: 0.02em;" title="Versión 2.4 — Incluye cuadrillas por empresa (14/9) y finiquitos >= fecha de reporte">v2.4</span>
+          </h1>
           <p class="workspace-subtitle">
             <span id="header-data-status">Listo para consultar</span>
           </p>
@@ -290,9 +293,11 @@
       <span>Sistema: <strong>En Línea</strong></span>
       <span class="statusbar-separator">|</span>
       <span>Módulo: <strong>Consolidador de Personal</strong></span>
+      <span class="statusbar-separator">|</span>
+      <span>Versión: <strong style="color: #10b981;">v2.4</strong></span>
     </div>
     <div class="statusbar-center">
-      <span class="statusbar-signature">by <strong>Gabriel Panta</strong></span>
+      <span class="statusbar-signature">by <strong>Gabriel Panta</strong> • <strong>v2.4</strong></span>
     </div>
     <div class="statusbar-right">
       <span>Estado: <strong>Operativo</strong></span>
@@ -541,7 +546,7 @@
   <script src="exceljs.min.js"></script>
   <script src="xlsx.full.min.js"></script>
   <!-- Main Application Logic -->
-  <script src="js/app.js?v=20261103_jornal_si"></script>
+  <script src="js/app.js?v=20261126_finiquitos_rep"></script>
   <!-- Sidebar & Navigation Menu Controller -->
   
 

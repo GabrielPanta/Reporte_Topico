@@ -170,16 +170,41 @@
     });
   }
 
-  // Helper para verificar si un trabajador está finiquitado o no vigente
-  function isWorkerFiniquitado(row) {
+  // Helper para verificar si un trabajador está finiquitado antes de la fecha de reporte
+  // Incluye en el consolidado a quienes tengan FechaFiniquito igual o posterior (>=) a la fecha de reporte (hoy)
+  function isWorkerFiniquitado(row, reportDate = null) {
     if (!row) return false;
+
+    const baseDate = (reportDate instanceof Date && !isNaN(reportDate.getTime())) ? reportDate : new Date();
+    const cutoffDay = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate());
+
+    // 1. Evaluar primero si existe columna de FechaFiniquito
+    for (const [key, rawVal] of Object.entries(row)) {
+      if (rawVal === undefined || rawVal === null || rawVal === '') continue;
+      const clean = cleanHeader(key);
+      if (clean.includes('fechafiniquito') || clean.includes('fecfiniquito')) {
+        const strVal = String(rawVal).trim();
+        if (!strVal || strVal.toLowerCase() === 'none' || strVal.toLowerCase() === 'null' || strVal === '-' || strVal === '0' || strVal.toLowerCase() === '(en blanco)') {
+          continue;
+        }
+        const parsedFin = parseDateValue(rawVal);
+        if (parsedFin && !isNaN(parsedFin.getTime())) {
+          const finDay = new Date(parsedFin.getFullYear(), parsedFin.getMonth(), parsedFin.getDate());
+          // Si la fecha de finiquito es igual o posterior a la fecha de reporte (ej. hoy 26 en adelante), NO excluir
+          return finDay.getTime() < cutoffDay.getTime();
+        }
+        return true;
+      }
+    }
+
+    // 2. Si no tiene FechaFiniquito, evaluar otros indicadores de baja / no vigencia
     for (const [key, rawVal] of Object.entries(row)) {
       if (rawVal === undefined || rawVal === null || rawVal === '') continue;
       const clean = cleanHeader(key);
       const strVal = String(rawVal).trim().toLowerCase();
       if (strVal === '' || strVal === 'none' || strVal === 'null') continue;
 
-      if (clean.includes('fechafiniquito') || clean.includes('fecfiniquito') || clean.includes('causalenfiniquito') || clean.includes('causalfiniquito')) {
+      if (clean.includes('causalenfiniquito') || clean.includes('causalfiniquito')) {
         return true;
       }
       if (clean === 'vigencia' || clean === 'vigenciaultimocontrato' || clean === 'vigente') {
@@ -4559,8 +4584,21 @@
       });
     }
 
-    // Step 2.5: Index File 5 (Catálogo de Cuadrillas & Encargados) - Optimizado O(1)
-    const cuadrillasCatalogMap = new Map();
+    // Helper local: extrae el IdEmpresa explícito de una fila ('14' Verfrut, '9' Rapel, etc.) o '' si la fila no trae empresa
+    const getExplicitRowEmpresaId = (r) => {
+      if (!r) return '';
+      const rawEmpVal = (r['IdEmpresa'] !== undefined && r['IdEmpresa'] !== null && String(r['IdEmpresa']).trim() !== '')
+        ? r['IdEmpresa']
+        : ((r['IDEMPRESA'] !== undefined && r['IDEMPRESA'] !== null && String(r['IDEMPRESA']).trim() !== '')
+          ? r['IDEMPRESA']
+          : extractFromRow(r, ['idempresa', 'id_empresa', 'empresa', 'nombreempresa', 'razonsocial', 'compania', 'nom_empresa']));
+      if (rawEmpVal === null || rawEmpVal === undefined || String(rawEmpVal).trim() === '') return '';
+      return resolveEmpresaId(rawEmpVal);
+    };
+
+    // Step 2.5: Index File 5 (Catálogo de Cuadrillas & Encargados aislado estrictamente por Empresa) - Optimizado O(1)
+    const cuadrillasByEmpresaMap = new Map(); // Map<empId, Map<cleanCuadId, desc>>
+    const cuadrillasUnscopedMap = new Map();  // Solo para Excel manual / Demo sin columna Empresa
     if (state.file5.data && state.file5.data.length > 0) {
       const f5Sample = state.file5.data[0] || {};
       const f5Headers = Object.keys(f5Sample);
@@ -4578,37 +4616,70 @@
 
         if (idVal) {
           const cleanId = cleanHeader(idVal);
-          if (cleanId) cuadrillasCatalogMap.set(cleanId, descVal || nomVal || idVal);
+          if (!cleanId) return;
+          const resolvedLabel = descVal || nomVal || idVal;
+          const cEmpId = getExplicitRowEmpresaId(cRow);
+
+          let targetMap = cuadrillasUnscopedMap;
+          if (cEmpId) {
+            if (!cuadrillasByEmpresaMap.has(cEmpId)) {
+              cuadrillasByEmpresaMap.set(cEmpId, new Map());
+            }
+            targetMap = cuadrillasByEmpresaMap.get(cEmpId);
+          }
+
+          targetMap.set(cleanId, resolvedLabel);
+          if (/^\d+$/.test(cleanId)) {
+            const numId = String(parseInt(cleanId, 10));
+            if (!targetMap.has(numId)) {
+              targetMap.set(numId, resolvedLabel);
+            }
+          }
         }
       });
     }
 
-    // Step 3: Index File 2 (Último día laborado con selección inteligente)
-    const lastDayIndex = new Map();
-    state.file2.data.forEach(row => {
-      const key = cleanHeader(row[keyCol2]);
-      if (!key) return;
-
-      const existingRow = lastDayIndex.get(key);
+    // Step 3: Index File 2 (Último día laborado aislado por Empresa con selección inteligente)
+    const lastDayIndexByEmpresa = new Map(); // Key: `${dni}::${empId}`
+    const lastDayIndexUnscoped = new Map();  // Key: `${dni}` (solo si la fila no trae Empresa)
+    const upsertLastDayRow = (targetMap, mapKey, row) => {
+      if (!mapKey) return;
+      const existingRow = targetMap.get(mapKey);
       if (!existingRow) {
-        lastDayIndex.set(key, row);
-      } else {
-        // Si hay múltiples filas para el mismo trabajador, priorizar la fila con labor real sobre 'FALTA' o vacía
-        const existingAct = extractRawFromRow(existingRow, ['actividad', 'tipoactividad', 'motivo']) || '';
-        const newAct = extractRawFromRow(row, ['actividad', 'tipoactividad', 'motivo']) || '';
-        
-        const existingIsFalta = !existingAct || isAbsenceActivity(existingAct) || String(existingAct).toUpperCase().includes('FALTA');
-        const newIsFalta = !newAct || isAbsenceActivity(newAct) || String(newAct).toUpperCase().includes('FALTA');
+        targetMap.set(mapKey, row);
+        return;
+      }
+      // Si hay múltiples filas para el mismo trabajador en la misma empresa, priorizar labor real sobre 'FALTA' o vacía
+      const existingAct = extractRawFromRow(existingRow, ['actividad', 'tipoactividad', 'motivo']) || '';
+      const newAct = extractRawFromRow(row, ['actividad', 'tipoactividad', 'motivo']) || '';
 
-        if (existingIsFalta && !newIsFalta) {
-          lastDayIndex.set(key, row);
-        } else if (!existingIsFalta && !newIsFalta) {
-          const existingScore = (existingRow['IdCuadrilla'] ? 1 : 0) + (existingRow['Bus Patente'] ? 1 : 0) + (existingRow['LABOR'] ? 1 : 0);
-          const newScore = (row['IdCuadrilla'] ? 1 : 0) + (row['Bus Patente'] ? 1 : 0) + (row['LABOR'] ? 1 : 0);
-          if (newScore > existingScore) {
-            lastDayIndex.set(key, row);
-          }
+      const existingIsFalta = !existingAct || isAbsenceActivity(existingAct) || String(existingAct).toUpperCase().includes('FALTA');
+      const newIsFalta = !newAct || isAbsenceActivity(newAct) || String(newAct).toUpperCase().includes('FALTA');
+
+      if (existingIsFalta && !newIsFalta) {
+        targetMap.set(mapKey, row);
+      } else if (!existingIsFalta && !newIsFalta) {
+        const existingScore = (existingRow['IdCuadrilla'] ? 1 : 0) + (existingRow['Bus Patente'] ? 1 : 0) + (existingRow['LABOR'] ? 1 : 0);
+        const newScore = (row['IdCuadrilla'] ? 1 : 0) + (row['Bus Patente'] ? 1 : 0) + (row['LABOR'] ? 1 : 0);
+        if (newScore > existingScore) {
+          targetMap.set(mapKey, row);
         }
+      }
+    };
+
+    state.file2.data.forEach(row => {
+      const rawKey2 = row[keyCol2];
+      const cleanDni2 = cleanWorkerDni(rawKey2) || cleanHeader(rawKey2);
+      const altKey2 = cleanHeader(rawKey2);
+      if (!cleanDni2 && !altKey2) return;
+
+      const f2EmpId = getExplicitRowEmpresaId(row);
+      if (f2EmpId) {
+        if (cleanDni2) upsertLastDayRow(lastDayIndexByEmpresa, `${cleanDni2}::${f2EmpId}`, row);
+        if (altKey2 && altKey2 !== cleanDni2) upsertLastDayRow(lastDayIndexByEmpresa, `${altKey2}::${f2EmpId}`, row);
+      } else {
+        if (cleanDni2) upsertLastDayRow(lastDayIndexUnscoped, cleanDni2, row);
+        if (altKey2 && altKey2 !== cleanDni2) upsertLastDayRow(lastDayIndexUnscoped, altKey2, row);
       }
     });
 
@@ -4640,7 +4711,21 @@
       }
       seenWorkerIds.add(dedupeExactKey);
 
-      const row2 = lastDayIndex.get(workerId) || lastDayIndex.get(cleanHeader(rawWorkerId)) || null;
+      const row1EmpId = getExplicitRowEmpresaId(row1);
+      const altWorkerKey = cleanHeader(rawWorkerId);
+      let row2 = null;
+      if (row1EmpId && lastDayIndexByEmpresa.size > 0) {
+        row2 = lastDayIndexByEmpresa.get(`${workerId}::${row1EmpId}`) ||
+               lastDayIndexByEmpresa.get(`${altWorkerKey}::${row1EmpId}`) ||
+               lastDayIndexUnscoped.get(workerId) ||
+               lastDayIndexUnscoped.get(altWorkerKey) ||
+               null;
+      } else {
+        row2 = lastDayIndexUnscoped.get(workerId) ||
+               lastDayIndexUnscoped.get(altWorkerKey) ||
+               (row1EmpId ? (lastDayIndexByEmpresa.get(`${workerId}::${row1EmpId}`) || lastDayIndexByEmpresa.get(`${altWorkerKey}::${row1EmpId}`)) : null) ||
+               null;
+      }
       const markingCount = markingsIndex.get(workerId) || markingsIndex.get(cleanHeader(rawWorkerId)) || 0;
       const hasMarkings = markingCount > 0;
 
@@ -4877,23 +4962,34 @@
                              (tareoFallback && tareoFallback.cuartel ? tareoFallback.cuartel : '');
       }
 
-      // ENCARGADO: IdCuadrilla + Descripcion de la Cuadrilla
+      // ENCARGADO: IdCuadrilla + Descripcion de la Cuadrilla (aislado estrictamente por Empresa: 14 Verfrut / 9 Rapel)
       let encargadoConsolidado = '';
       const rawIdCuadrilla = (row2 ? (elements.cuadrillaSelect2 && elements.cuadrillaSelect2.value && row2[elements.cuadrillaSelect2.value] !== undefined ? formatCellValue(row2[elements.cuadrillaSelect2.value]) : extractFromRow(row2, ['idcuadrilla', 'id_cuadrilla', 'cuadrilla'])) : '') ||
                              extractFromRow(row1, ['idcuadrilla', 'id_cuadrilla', 'cuadrilla']);
-      
+
       if (rawIdCuadrilla) {
         const cleanIdCuad = cleanHeader(rawIdCuadrilla);
-        if (cuadrillasCatalogMap.size > 0 && cuadrillasCatalogMap.has(cleanIdCuad)) {
-          const descCuad = cuadrillasCatalogMap.get(cleanIdCuad);
-          if (descCuad) {
-            if (descCuad.startsWith(rawIdCuadrilla)) {
-              encargadoConsolidado = descCuad;
-            } else {
-              encargadoConsolidado = `${rawIdCuadrilla} ${descCuad}`;
-            }
+        const numIdCuad = /^\d+$/.test(cleanIdCuad) ? String(parseInt(cleanIdCuad, 10)) : '';
+        const workerCuadEmpId = row1EmpId || resolveEmpresaId(empresaConsolidada);
+
+        let descCuad = '';
+        if (cuadrillasByEmpresaMap.size > 0) {
+          const empCuadMap = cuadrillasByEmpresaMap.get(workerCuadEmpId);
+          if (empCuadMap) {
+            descCuad = empCuadMap.get(cleanIdCuad) || (numIdCuad ? (empCuadMap.get(numIdCuad) || '') : '');
+          }
+          if (!descCuad && cuadrillasUnscopedMap.size > 0) {
+            descCuad = cuadrillasUnscopedMap.get(cleanIdCuad) || (numIdCuad ? (cuadrillasUnscopedMap.get(numIdCuad) || '') : '');
+          }
+        } else if (cuadrillasUnscopedMap.size > 0) {
+          descCuad = cuadrillasUnscopedMap.get(cleanIdCuad) || (numIdCuad ? (cuadrillasUnscopedMap.get(numIdCuad) || '') : '');
+        }
+
+        if (descCuad) {
+          if (descCuad.startsWith(rawIdCuadrilla)) {
+            encargadoConsolidado = descCuad;
           } else {
-            encargadoConsolidado = rawIdCuadrilla;
+            encargadoConsolidado = `${rawIdCuadrilla} ${descCuad}`;
           }
         } else {
           encargadoConsolidado = rawIdCuadrilla;

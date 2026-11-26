@@ -591,6 +591,35 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
         except Exception:
             fechaini = f"{max_day:02d}/{mes:02d}/{anio}"
 
+        # Fecha de corte del reporte para filtro de finiquitos (por defecto hoy: incluye finiquitos >= fecha_reporte)
+        report_date = now.date()
+        raw_fecha_rep = params.get('fechaReporte', [None])[0]
+        if raw_fecha_rep:
+            s_rep = str(raw_fecha_rep).strip()[:10]
+            for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%Y/%m/%d'):
+                try:
+                    report_date = datetime.datetime.strptime(s_rep, fmt).date()
+                    break
+                except ValueError:
+                    pass
+
+        def parse_finiquito_date(val):
+            if not val:
+                return None
+            if isinstance(val, datetime.datetime):
+                return val.date()
+            if isinstance(val, datetime.date):
+                return val
+            s = str(val).strip()
+            if not s or s.lower() in ('none', 'null', '-', '0', '(en blanco)'):
+                return None
+            for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%Y/%m/%d'):
+                try:
+                    return datetime.datetime.strptime(s[:10], fmt).date()
+                except ValueError:
+                    pass
+            return None
+
         try:
             conn = get_sql_connection(timeout=120)
             cursor = conn.cursor()
@@ -657,20 +686,24 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
                     item['IdEmpresa'] = id_empresa
                     item['Empresa'] = EMPRESAS_MAP.get(id_empresa, f'EMPRESA {id_empresa}')
 
-                    # Filtrar finiquitados o no vigentes
+                    # Filtrar finiquitados anteriores a la fecha de reporte
+                    # (Se incluyen trabajadores sin finiquito y aquellos con FechaFiniquito >= report_date)
                     fec_fin = item.get('FechaFiniquito')
+                    fin_date = parse_finiquito_date(fec_fin)
                     causal_fin = item.get('Causal En Finiquito')
                     vig = str(item.get('Vigencia', '')).strip().lower()
                     vig_uc = str(item.get('Vigencia Ultimo Contrato', '')).strip().lower()
                     nro_fin = item.get('Nro de Finiquitados')
 
-                    is_finiquitado = bool(
-                        (fec_fin and str(fec_fin).strip() and str(fec_fin).strip() != 'None') or
-                        (causal_fin and str(causal_fin).strip() and str(causal_fin).strip() != 'None') or
-                        vig == 'no' or
-                        vig_uc == 'no' or
-                        (nro_fin and str(nro_fin).strip() not in ('0', '', 'None'))
-                    )
+                    if fin_date is not None:
+                        is_finiquitado = (fin_date < report_date)
+                    else:
+                        is_finiquitado = bool(
+                            (causal_fin and str(causal_fin).strip() and str(causal_fin).strip() != 'None') or
+                            vig == 'no' or
+                            vig_uc == 'no' or
+                            (nro_fin and str(nro_fin).strip() not in ('0', '', 'None'))
+                        )
 
                     if is_finiquitado:
                         continue
@@ -998,10 +1031,17 @@ class CustomHTTPHandler(SimpleHTTPRequestHandler):
 
                 raw_rows = cursor.fetchall()
                 raw_data = self._rows_to_dicts(columns, raw_rows)
+                for extra_col in ('IdEmpresa', 'Empresa'):
+                    if extra_col not in all_columns:
+                        all_columns.append(extra_col)
                 for item in raw_data:
                     item['IdEmpresa'] = id_empresa
                     item['Empresa'] = EMPRESAS_MAP.get(id_empresa, f'EMPRESA {id_empresa}')
-                    c_id = f"{item.get('IDCUADRILLA', '')}_{id_empresa}"
+                    raw_cuad_id = next(
+                        (item.get(k) for k in ('IDCUADRILLA', 'IdCuadrilla', 'idcuadrilla', 'id_cuadrilla') if k in item and item.get(k) is not None),
+                        ''
+                    )
+                    c_id = f"{str(raw_cuad_id).strip()}_{id_empresa}"
                     if c_id not in seen_cuads:
                         seen_cuads.add(c_id)
                         data.append(item)
@@ -1617,7 +1657,7 @@ def main():
     try:
         import webview
         window = webview.create_window(
-            title='Consolidador de Personal, Labores y Marcaciones - Unifrutti',
+            title='Consolidador de Personal, Labores y Marcaciones - Unifrutti (v2.4)',
             url=url,
             width=1360,
             height=880,
